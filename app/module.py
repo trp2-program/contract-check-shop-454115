@@ -87,6 +87,14 @@ def _status(ticket_id, status):
     )
 
 
+def _approvals_post(ticket_id, text):
+    return Action(
+        tool="teamchat_post",
+        args={"channel": "approvals", "text": text},
+        key=["approvals", ticket_id],
+    )
+
+
 def _parse_amount(text):
     if not text:
         return None
@@ -109,20 +117,20 @@ def decide(event, facts, reading):
     missing = facts.get("missing") or []
 
     if reading is None:
-        return _hand_to_person(ticket_id, "Your message could not be read; a colleague will help.", ["R1"])
+        return _hand_to_person(ticket_id, "Your message could not be read; a colleague will help.", ["R1", "R2"])
 
     ticket_wrap = facts.get("ticket")
     if ticket_wrap is None:
         for m in missing:
             if m.endswith(":not_found"):
-                return Decision(actions=[], summary="nothing to do; ticket not found", clauses=["R1"])
-        return _hand_to_person(ticket_id, "The ticket could not be loaded; a colleague will help.", ["R1"])
+                return Decision(actions=[], summary="nothing to do; ticket not found", clauses=["R1", "R2"])
+        return _hand_to_person(ticket_id, "The ticket could not be loaded; a colleague will help.", ["R1", "R2"])
 
     if ticket_wrap.get("merged_into"):
-        return Decision(actions=[], summary="duplicate already merged", clauses=["R1"])
+        return Decision(actions=[], summary="duplicate already merged", clauses=["R1", "R2"])
     ticket = ticket_wrap["ticket"]
     if ticket.get("status") in ("solved", "closed"):
-        return Decision(actions=[], summary="ticket already closed", clauses=["R1"])
+        return Decision(actions=[], summary="ticket already closed", clauses=["R1", "R2"])
 
     entries = facts.get("tickets") or [ticket_wrap]
     same_order = [e for e in entries if e["ticket"].get("order_id") == ticket.get("order_id")]
@@ -136,21 +144,21 @@ def decide(event, facts, reading):
             args={"ticket_id": ticket_id, "into_ticket_id": primary},
             key=["merge", ticket_id, primary],
         )
-        return Decision(actions=[merge], summary=f"merged duplicate into {primary}", clauses=["R1"])
+        return Decision(actions=[merge], summary=f"merged duplicate into {primary}", clauses=["R1", "R2"])
 
     if "reading" in missing:
-        return _ask(ticket_id, "Please tell us the amount you would like refunded, in whole cents.", ["R1"])
+        return _ask(ticket_id, "Please tell us the amount you would like refunded, in whole cents.", ["R1", "R2"])
 
     requested = _parse_amount(ticket_wrap.get("text"))
     if requested is None or requested <= 0:
-        return _ask(ticket_id, "Please reply with the amount you would like refunded, in whole cents.", ["R1"])
+        return _ask(ticket_id, "Please reply with the amount you would like refunded, in whole cents.", ["R1", "R2"])
 
     payments = facts.get("payments")
     if payments is None:
         return _ask(
             ticket_id,
             "We could not confirm the payment for this order; please confirm the order number.",
-            ["R1"],
+            ["R1", "R2"],
         )
     remaining = int(payments.get("remaining") or 0)
     payable = min(requested, remaining)
@@ -158,11 +166,11 @@ def decide(event, facts, reading):
     if payable == 0:
         return Decision(
             actions=[
-                _reply(ticket_id, "No further refund is available on this order.", ["R1"]),
+                _reply(ticket_id, "No further refund is available on this order.", ["R1", "R2"]),
                 _status(ticket_id, "solved"),
             ],
             summary="nothing left to refund",
-            clauses=["R1"],
+            clauses=["R1", "R2"],
         )
 
     refund = Action(
@@ -176,13 +184,18 @@ def decide(event, facts, reading):
     )
     note = ""
     if requested > remaining:
-        note = f" (that is the most remaining on this order)"
+        note = " (that is the most remaining on this order)"
+    post = _approvals_post(
+        ticket_id,
+        f"Refund of {usd(payable)} on order {ticket.get('order_id')} for ticket {ticket_id} (rules R1, R2).",
+    )
     done = [
         refund,
-        _reply(ticket_id, f"We refunded {usd(payable)} to your original payment method{note}.", ["R1"]),
+        post,
+        _reply(ticket_id, f"We refunded {usd(payable)} to your original payment method{note}.", ["R1", "R2"]),
         _status(ticket_id, "solved"),
     ]
-    return Decision(actions=done, summary=f"refunded {usd(payable)}", clauses=["R1"])
+    return Decision(actions=done, summary=f"refunded {usd(payable)}", clauses=["R1", "R2"])
 
 
 def _ask(ticket_id, text, rules):
