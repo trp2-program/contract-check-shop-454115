@@ -49,13 +49,19 @@ def fetch(event, reading, read):
             found = read("helpdesk_search", query=query)
         except WorldError:
             found = None
+        if isinstance(found, str):
+            found = [found]
         for tid in found or []:
-            if tid not in ids:
+            if isinstance(tid, dict):
+                tid = tid.get("ticket_id") or tid.get("id")
+            if tid and tid not in ids:
                 ids.append(tid)
     if ticket_id not in ids:
         ids.append(ticket_id)
     tickets = []
     for tid in ids:
+        if not isinstance(tid, str):
+            continue
         try:
             got = read("helpdesk_get_ticket", ticket_id=tid)
         except WorldError:
@@ -117,8 +123,11 @@ def _parse_amount(text):
 
 def _wrap_ticket(ticket_wrap):
     if not isinstance(ticket_wrap, dict):
-        return None, {}
-    return ticket_wrap, (ticket_wrap.get("ticket") or {})
+        return {}, {}
+    inner = ticket_wrap.get("ticket")
+    if not isinstance(inner, dict):
+        inner = {}
+    return ticket_wrap, inner
 
 
 def decide(event, facts, reading):
@@ -129,15 +138,13 @@ def decide(event, facts, reading):
         return _hand_to_person(ticket_id, "A colleague will help with your request.", ["R1", "R2"])
 
     ticket_wrap = facts.get("ticket")
-    if ticket_wrap is None:
+    if not isinstance(ticket_wrap, dict):
         for m in missing:
-            if m.endswith(":not_found"):
+            if str(m).endswith(":not_found"):
                 return Decision(actions=[], summary="ticket not found", clauses=["R1", "R2"])
         return _hand_to_person(ticket_id, "A colleague will help with your request.", ["R1", "R2"])
 
     wrap, ticket = _wrap_ticket(ticket_wrap)
-    if wrap is None:
-        return _hand_to_person(ticket_id, "A colleague will help with your request.", ["R1", "R2"])
     if wrap.get("merged_into"):
         return Decision(actions=[], summary="duplicate already merged", clauses=["R1", "R2"])
     if ticket.get("status") in ("solved", "closed"):
@@ -145,14 +152,12 @@ def decide(event, facts, reading):
 
     entries = [e for e in (facts.get("tickets") or []) if isinstance(e, dict)]
     order_id = ticket.get("order_id")
-    same_order = [
-        e for e in entries if _wrap_ticket(e)[1].get("order_id") == order_id
-    ]
+    same_order = [e for e in entries if _wrap_ticket(e)[1].get("order_id") == order_id]
     if not same_order:
         same_order = [wrap]
     same_order.sort(
         key=lambda e: (
-            (_wrap_ticket(e)[1].get("created_at") or ""),
+            _wrap_ticket(e)[1].get("created_at") or "",
             e.get("ticket_id") or "",
         )
     )
