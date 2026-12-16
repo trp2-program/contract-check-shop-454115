@@ -6,7 +6,8 @@ from runtime.world import WorldError
 
 
 def customer_text(event, read):
-    if event["kind"] != "ticket.received":
+    kind = event.get("kind") or ""
+    if not kind.startswith("ticket."):
         return None
     try:
         return read("helpdesk_get_ticket", ticket_id=event["payload"]["ticket_id"])["text"]
