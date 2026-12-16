@@ -11,11 +11,12 @@ def customer_text(event, read):
         return None
     try:
         return read("helpdesk_get_ticket", ticket_id=event["payload"]["ticket_id"])["text"]
-    except WorldError:
+    except (WorldError, KeyError, TypeError):
         return None
 
 
 def _code(exc):
+    code = None
     try:
         code = exc.code
     except AttributeError:
@@ -30,12 +31,16 @@ def fetch(event, reading, read):
         facts["missing"].append("reading")
         return facts
     try:
-        facts["ticket"] = read("helpdesk_get_ticket", ticket_id=ticket_id)
+        got = read("helpdesk_get_ticket", ticket_id=ticket_id)
     except WorldError as exc:
         facts["missing"].append("ticket:" + _code(exc))
         return facts
-    ticket = (facts["ticket"] or {}).get("ticket") or {}
-    if (facts["ticket"] or {}).get("merged_into"):
+    if not isinstance(got, dict):
+        facts["missing"].append("ticket:not_found")
+        return facts
+    facts["ticket"] = got
+    ticket = got.get("ticket") or {}
+    if got.get("merged_into"):
         return facts
     if ticket.get("status") in ("solved", "closed"):
         return facts
@@ -56,11 +61,11 @@ def fetch(event, reading, read):
     tickets = []
     for tid in ids:
         try:
-            got = read("helpdesk_get_ticket", ticket_id=tid)
+            item = read("helpdesk_get_ticket", ticket_id=tid)
         except WorldError:
             continue
-        if got and got.get("ticket"):
-            tickets.append(got)
+        if isinstance(item, dict) and item.get("ticket"):
+            tickets.append(item)
     facts["tickets"] = tickets
 
     order_id = ticket.get("order_id")
@@ -129,11 +134,11 @@ def decide(event, facts, reading):
     ticket_id = event["payload"]["ticket_id"]
     missing = facts.get("missing") or []
 
-    if reading is None and "reading" in missing:
+    if reading is None:
         return _hand_to_person(ticket_id, "Your message could not be read; a colleague will help.", ["R1"])
 
     ticket_wrap = facts.get("ticket")
-    if ticket_wrap is None:
+    if not isinstance(ticket_wrap, dict):
         for m in missing:
             if m.endswith(":not_found"):
                 return Decision(actions=[], summary="nothing to do; ticket not found", clauses=["R1"])
@@ -145,12 +150,14 @@ def decide(event, facts, reading):
     if ticket.get("status") in ("solved", "closed"):
         return Decision(actions=[], summary="ticket already closed", clauses=["R1"])
 
-    entries = facts.get("tickets") or [ticket_wrap]
+    entries = [e for e in (facts.get("tickets") or []) if isinstance(e, dict) and isinstance(e.get("ticket"), dict)]
+    if not entries:
+        entries = [ticket_wrap]
     same_order = [e for e in entries if (e.get("ticket") or {}).get("order_id") == ticket.get("order_id")]
     if not same_order:
         same_order = [ticket_wrap]
-    same_order.sort(key=lambda e: ((e.get("ticket") or {}).get("created_at") or "", e["ticket_id"]))
-    primary = same_order[0]["ticket_id"]
+    same_order.sort(key=lambda e: ((e.get("ticket") or {}).get("created_at") or "", e.get("ticket_id") or ""))
+    primary = same_order[0].get("ticket_id")
     if ticket_id != primary:
         merge = Action(
             tool="helpdesk_merge",
@@ -164,13 +171,13 @@ def decide(event, facts, reading):
         return _ask(ticket_id, "Please reply with the amount you would like refunded, in whole cents.", ["R1"])
 
     payments = facts.get("payments")
-    if payments is None:
+    if not isinstance(payments, dict):
         return _ask(
             ticket_id,
             "We could not confirm the payment for this order; please confirm the order number.",
             ["R1"],
         )
-    remaining = int((payments or {}).get("remaining") or 0)
+    remaining = int(payments.get("remaining") or 0)
     payable = min(requested, remaining)
 
     if payable == 0:
