@@ -13,6 +13,8 @@ def customer_text(event, read):
         return read("helpdesk_get_ticket", ticket_id=event["payload"]["ticket_id"])["text"]
     except WorldError:
         return None
+    except Exception:
+        return None
 
 
 def _code(exc):
@@ -131,7 +133,11 @@ def _wrap_ticket(ticket_wrap):
 
 
 def decide(event, facts, reading):
-    ticket_id = event["payload"]["ticket_id"]
+    payload = event.get("payload") or {}
+    ticket_id = payload.get("ticket_id") or facts.get("ticket_id") or ""
+    if not ticket_id:
+        return Decision(actions=[], summary="no ticket in event", clauses=["R1", "R2"])
+
     missing = facts.get("missing") or []
 
     if reading is None:
@@ -161,7 +167,7 @@ def decide(event, facts, reading):
             e.get("ticket_id") or "",
         )
     )
-    primary = same_order[0].get("ticket_id")
+    primary = (same_order[0] or {}).get("ticket_id")
     if primary and ticket_id != primary:
         merge = Action(
             tool="helpdesk_merge",
@@ -185,11 +191,17 @@ def decide(event, facts, reading):
             "We could not confirm the payment for this order. Please reply with your order number.",
             ["R1"],
         )
-    remaining = int(payments.get("remaining") or 0)
+    try:
+        remaining = int(payments.get("remaining") or 0)
+    except (TypeError, ValueError):
+        remaining = 0
     paid = payments.get("paid")
     limit = remaining
     if paid is not None:
-        limit = min(limit, int(paid))
+        try:
+            limit = min(limit, int(paid))
+        except (TypeError, ValueError):
+            pass
     payable = min(requested, max(limit, 0))
 
     if payable <= 0:
@@ -205,7 +217,7 @@ def decide(event, facts, reading):
     refund = Action(
         tool="payments_refund",
         args={
-            "order_id": order_id,
+            "order_id": order_id or "",
             "amount": payable,
             "reason": f"Customer request on {ticket_id}",
         },
@@ -244,7 +256,10 @@ def _hand_to_person(ticket_id, why, rules):
 
 
 def on_error(event, message):
-    ticket_id = event["payload"]["ticket_id"]
+    payload = event.get("payload") or {}
+    ticket_id = payload.get("ticket_id")
+    if not ticket_id:
+        return Decision(actions=[], summary="could not handle case: no ticket", clauses=[])
     return Decision(
         actions=[
             _reply(ticket_id, "A colleague will look into this and reply shortly.", []),
