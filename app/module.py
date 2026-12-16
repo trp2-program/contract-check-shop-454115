@@ -34,8 +34,8 @@ def fetch(event, reading, read):
     except WorldError as exc:
         facts["missing"].append("ticket:" + _code(exc))
         return facts
-    ticket = facts["ticket"].get("ticket") or {}
-    if facts["ticket"].get("merged_into"):
+    ticket = (facts["ticket"] or {}).get("ticket") or {}
+    if (facts["ticket"] or {}).get("merged_into"):
         return facts
     if ticket.get("status") in ("solved", "closed"):
         return facts
@@ -170,7 +170,7 @@ def decide(event, facts, reading):
             "We could not confirm the payment for this order; please confirm the order number.",
             ["R1"],
         )
-    remaining = int(payments.get("remaining") or 0)
+    remaining = int((payments or {}).get("remaining") or 0)
     payable = min(requested, remaining)
 
     if payable == 0:
