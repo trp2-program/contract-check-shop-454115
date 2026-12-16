@@ -15,6 +15,14 @@ def customer_text(event, read):
         return None
 
 
+def _code(exc):
+    try:
+        code = exc.code
+    except AttributeError:
+        code = None
+    return str(code) if code else "error"
+
+
 def fetch(event, reading, read):
     ticket_id = event["payload"]["ticket_id"]
     facts = {"ticket_id": ticket_id, "ticket": None, "tickets": [], "payments": None, "missing": []}
@@ -24,10 +32,9 @@ def fetch(event, reading, read):
     try:
         facts["ticket"] = read("helpdesk_get_ticket", ticket_id=ticket_id)
     except WorldError as exc:
-        code = getattr_code(exc)
-        facts["missing"].append("ticket:" + code)
+        facts["missing"].append("ticket:" + _code(exc))
         return facts
-    ticket = facts["ticket"]["ticket"]
+    ticket = facts["ticket"].get("ticket") or {}
     if facts["ticket"].get("merged_into"):
         return facts
     if ticket.get("status") in ("solved", "closed"):
@@ -49,25 +56,22 @@ def fetch(event, reading, read):
     tickets = []
     for tid in ids:
         try:
-            tickets.append(read("helpdesk_get_ticket", ticket_id=tid))
+            got = read("helpdesk_get_ticket", ticket_id=tid)
         except WorldError:
             continue
+        if got and got.get("ticket"):
+            tickets.append(got)
     facts["tickets"] = tickets
 
-    try:
-        facts["payments"] = read("payments_get", order_id=ticket.get("order_id"))
-    except WorldError as exc:
-        code = getattr_code(exc)
-        facts["missing"].append("payments:" + code)
+    order_id = ticket.get("order_id")
+    if not order_id:
+        facts["missing"].append("payments:no_order")
+    else:
+        try:
+            facts["payments"] = read("payments_get", order_id=order_id)
+        except WorldError as exc:
+            facts["missing"].append("payments:" + _code(exc))
     return facts
-
-
-def getattr_code(exc):
-    try:
-        code = exc.code
-    except AttributeError:
-        code = "error"
-    return str(code) if code else "error"
 
 
 def _reply(ticket_id, text, rules):
@@ -104,11 +108,28 @@ def _parse_amount(text):
     return None
 
 
+def _ask(ticket_id, text, rules):
+    return Decision(
+        actions=[_reply(ticket_id, text, rules), _status(ticket_id, "waiting_on_customer")],
+        summary="waiting on customer",
+        clauses=list(rules),
+    )
+
+
+def _hand_to_person(ticket_id, why, rules):
+    return Decision(
+        actions=[_reply(ticket_id, why, rules), _status(ticket_id, "with_person")],
+        summary=why,
+        clauses=list(rules),
+    )
+
+
 def decide(event, facts, reading):
+    facts = facts or {}
     ticket_id = event["payload"]["ticket_id"]
     missing = facts.get("missing") or []
 
-    if reading is None:
+    if reading is None and "reading" in missing:
         return _hand_to_person(ticket_id, "Your message could not be read; a colleague will help.", ["R1"])
 
     ticket_wrap = facts.get("ticket")
@@ -120,15 +141,15 @@ def decide(event, facts, reading):
 
     if ticket_wrap.get("merged_into"):
         return Decision(actions=[], summary="duplicate already merged", clauses=["R1"])
-    ticket = ticket_wrap["ticket"]
+    ticket = ticket_wrap.get("ticket") or {}
     if ticket.get("status") in ("solved", "closed"):
         return Decision(actions=[], summary="ticket already closed", clauses=["R1"])
 
     entries = facts.get("tickets") or [ticket_wrap]
-    same_order = [e for e in entries if e["ticket"].get("order_id") == ticket.get("order_id")]
+    same_order = [e for e in entries if (e.get("ticket") or {}).get("order_id") == ticket.get("order_id")]
     if not same_order:
         same_order = [ticket_wrap]
-    same_order.sort(key=lambda e: (e["ticket"].get("created_at") or "", e["ticket_id"]))
+    same_order.sort(key=lambda e: ((e.get("ticket") or {}).get("created_at") or "", e["ticket_id"]))
     primary = same_order[0]["ticket_id"]
     if ticket_id != primary:
         merge = Action(
@@ -137,9 +158,6 @@ def decide(event, facts, reading):
             key=["merge", ticket_id, primary],
         )
         return Decision(actions=[merge], summary=f"merged duplicate into {primary}", clauses=["R1"])
-
-    if "reading" in missing:
-        return _ask(ticket_id, "Please tell us the amount you would like refunded, in whole cents.", ["R1"])
 
     requested = _parse_amount(ticket_wrap.get("text"))
     if requested is None or requested <= 0:
@@ -174,31 +192,13 @@ def decide(event, facts, reading):
         },
         key=["refund", ticket_id, ticket.get("order_id") or ""],
     )
-    note = ""
-    if requested > remaining:
-        note = f" (that is the most remaining on this order)"
+    note = " (that is the most remaining on this order)" if requested > remaining else ""
     done = [
         refund,
         _reply(ticket_id, f"We refunded {usd(payable)} to your original payment method{note}.", ["R1"]),
         _status(ticket_id, "solved"),
     ]
     return Decision(actions=done, summary=f"refunded {usd(payable)}", clauses=["R1"])
-
-
-def _ask(ticket_id, text, rules):
-    return Decision(
-        actions=[_reply(ticket_id, text, rules), _status(ticket_id, "waiting_on_customer")],
-        summary="waiting on customer",
-        clauses=list(rules),
-    )
-
-
-def _hand_to_person(ticket_id, why, rules):
-    return Decision(
-        actions=[_reply(ticket_id, why, rules), _status(ticket_id, "with_person")],
-        summary=why,
-        clauses=list(rules),
-    )
 
 
 def on_error(event, message):
