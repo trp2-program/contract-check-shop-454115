@@ -11,17 +11,8 @@ def customer_text(event, read):
         return None
     try:
         return read("helpdesk_get_ticket", ticket_id=event["payload"]["ticket_id"])["text"]
-    except (WorldError, KeyError, TypeError):
+    except WorldError:
         return None
-
-
-def _code(exc):
-    code = None
-    try:
-        code = exc.code
-    except AttributeError:
-        code = None
-    return str(code) if code else "error"
 
 
 def fetch(event, reading, read):
@@ -31,16 +22,13 @@ def fetch(event, reading, read):
         facts["missing"].append("reading")
         return facts
     try:
-        got = read("helpdesk_get_ticket", ticket_id=ticket_id)
+        facts["ticket"] = read("helpdesk_get_ticket", ticket_id=ticket_id)
     except WorldError as exc:
-        facts["missing"].append("ticket:" + _code(exc))
+        code = getattr_code(exc)
+        facts["missing"].append("ticket:" + code)
         return facts
-    if not isinstance(got, dict):
-        facts["missing"].append("ticket:not_found")
-        return facts
-    facts["ticket"] = got
-    ticket = got.get("ticket") or {}
-    if got.get("merged_into"):
+    ticket = facts["ticket"]["ticket"]
+    if facts["ticket"].get("merged_into"):
         return facts
     if ticket.get("status") in ("solved", "closed"):
         return facts
@@ -61,22 +49,25 @@ def fetch(event, reading, read):
     tickets = []
     for tid in ids:
         try:
-            item = read("helpdesk_get_ticket", ticket_id=tid)
+            tickets.append(read("helpdesk_get_ticket", ticket_id=tid))
         except WorldError:
             continue
-        if isinstance(item, dict) and item.get("ticket"):
-            tickets.append(item)
     facts["tickets"] = tickets
 
-    order_id = ticket.get("order_id")
-    if not order_id:
-        facts["missing"].append("payments:no_order")
-    else:
-        try:
-            facts["payments"] = read("payments_get", order_id=order_id)
-        except WorldError as exc:
-            facts["missing"].append("payments:" + _code(exc))
+    try:
+        facts["payments"] = read("payments_get", order_id=ticket.get("order_id"))
+    except WorldError as exc:
+        code = getattr_code(exc)
+        facts["missing"].append("payments:" + code)
     return facts
+
+
+def getattr_code(exc):
+    try:
+        code = exc.code
+    except AttributeError:
+        code = "error"
+    return str(code) if code else "error"
 
 
 def _reply(ticket_id, text, rules):
@@ -113,24 +104,7 @@ def _parse_amount(text):
     return None
 
 
-def _ask(ticket_id, text, rules):
-    return Decision(
-        actions=[_reply(ticket_id, text, rules), _status(ticket_id, "waiting_on_customer")],
-        summary="waiting on customer",
-        clauses=list(rules),
-    )
-
-
-def _hand_to_person(ticket_id, why, rules):
-    return Decision(
-        actions=[_reply(ticket_id, why, rules), _status(ticket_id, "with_person")],
-        summary=why,
-        clauses=list(rules),
-    )
-
-
 def decide(event, facts, reading):
-    facts = facts or {}
     ticket_id = event["payload"]["ticket_id"]
     missing = facts.get("missing") or []
 
@@ -138,7 +112,7 @@ def decide(event, facts, reading):
         return _hand_to_person(ticket_id, "Your message could not be read; a colleague will help.", ["R1"])
 
     ticket_wrap = facts.get("ticket")
-    if not isinstance(ticket_wrap, dict):
+    if ticket_wrap is None:
         for m in missing:
             if m.endswith(":not_found"):
                 return Decision(actions=[], summary="nothing to do; ticket not found", clauses=["R1"])
@@ -146,18 +120,16 @@ def decide(event, facts, reading):
 
     if ticket_wrap.get("merged_into"):
         return Decision(actions=[], summary="duplicate already merged", clauses=["R1"])
-    ticket = ticket_wrap.get("ticket") or {}
+    ticket = ticket_wrap["ticket"]
     if ticket.get("status") in ("solved", "closed"):
         return Decision(actions=[], summary="ticket already closed", clauses=["R1"])
 
-    entries = [e for e in (facts.get("tickets") or []) if isinstance(e, dict) and isinstance(e.get("ticket"), dict)]
-    if not entries:
-        entries = [ticket_wrap]
-    same_order = [e for e in entries if (e.get("ticket") or {}).get("order_id") == ticket.get("order_id")]
+    entries = facts.get("tickets") or [ticket_wrap]
+    same_order = [e for e in entries if e["ticket"].get("order_id") == ticket.get("order_id")]
     if not same_order:
         same_order = [ticket_wrap]
-    same_order.sort(key=lambda e: ((e.get("ticket") or {}).get("created_at") or "", e.get("ticket_id") or ""))
-    primary = same_order[0].get("ticket_id")
+    same_order.sort(key=lambda e: (e["ticket"].get("created_at") or "", e["ticket_id"]))
+    primary = same_order[0]["ticket_id"]
     if ticket_id != primary:
         merge = Action(
             tool="helpdesk_merge",
@@ -166,12 +138,15 @@ def decide(event, facts, reading):
         )
         return Decision(actions=[merge], summary=f"merged duplicate into {primary}", clauses=["R1"])
 
+    if "reading" in missing:
+        return _ask(ticket_id, "Please tell us the amount you would like refunded, in whole cents.", ["R1"])
+
     requested = _parse_amount(ticket_wrap.get("text"))
     if requested is None or requested <= 0:
         return _ask(ticket_id, "Please reply with the amount you would like refunded, in whole cents.", ["R1"])
 
     payments = facts.get("payments")
-    if not isinstance(payments, dict):
+    if payments is None:
         return _ask(
             ticket_id,
             "We could not confirm the payment for this order; please confirm the order number.",
@@ -199,13 +174,31 @@ def decide(event, facts, reading):
         },
         key=["refund", ticket_id, ticket.get("order_id") or ""],
     )
-    note = " (that is the most remaining on this order)" if requested > remaining else ""
+    note = ""
+    if requested > remaining:
+        note = f" (that is the most remaining on this order)"
     done = [
         refund,
         _reply(ticket_id, f"We refunded {usd(payable)} to your original payment method{note}.", ["R1"]),
         _status(ticket_id, "solved"),
     ]
     return Decision(actions=done, summary=f"refunded {usd(payable)}", clauses=["R1"])
+
+
+def _ask(ticket_id, text, rules):
+    return Decision(
+        actions=[_reply(ticket_id, text, rules), _status(ticket_id, "waiting_on_customer")],
+        summary="waiting on customer",
+        clauses=list(rules),
+    )
+
+
+def _hand_to_person(ticket_id, why, rules):
+    return Decision(
+        actions=[_reply(ticket_id, why, rules), _status(ticket_id, "with_person")],
+        summary=why,
+        clauses=list(rules),
+    )
 
 
 def on_error(event, message):
