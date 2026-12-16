@@ -27,8 +27,9 @@ def fetch(event, reading, read):
         code = getattr_code(exc)
         facts["missing"].append("ticket:" + code)
         return facts
-    ticket = facts["ticket"]["ticket"]
-    if facts["ticket"].get("merged_into"):
+    wrap = facts["ticket"]
+    ticket = (wrap or {}).get("ticket") or {}
+    if wrap.get("merged_into"):
         return facts
     if ticket.get("status") in ("solved", "closed"):
         return facts
@@ -128,15 +129,15 @@ def decide(event, facts, reading):
 
     if ticket_wrap.get("merged_into"):
         return Decision(actions=[], summary="duplicate already merged", clauses=["R1", "R2"])
-    ticket = ticket_wrap["ticket"]
+    ticket = ticket_wrap.get("ticket") or {}
     if ticket.get("status") in ("solved", "closed"):
         return Decision(actions=[], summary="ticket already closed", clauses=["R1", "R2"])
 
     entries = facts.get("tickets") or [ticket_wrap]
-    same_order = [e for e in entries if e["ticket"].get("order_id") == ticket.get("order_id")]
+    same_order = [e for e in entries if ((e or {}).get("ticket") or {}).get("order_id") == ticket.get("order_id")]
     if not same_order:
         same_order = [ticket_wrap]
-    same_order.sort(key=lambda e: (e["ticket"].get("created_at") or "", e["ticket_id"]))
+    same_order.sort(key=lambda e: ((e.get("ticket") or {}).get("created_at") or "", e.get("ticket_id") or ""))
     primary = same_order[0]["ticket_id"]
     if ticket_id != primary:
         merge = Action(
